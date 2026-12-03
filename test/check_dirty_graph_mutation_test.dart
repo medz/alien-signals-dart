@@ -150,6 +150,30 @@ void main() {
     replacement!();
   });
 
+  test('dirty checking keeps a path cleared by a nested read', () {
+    final source = signal(0), other = signal(0);
+    final leaf = computed((_) {
+      other.set(source());
+      return 0;
+    });
+    final middle = computed((_) => leaf());
+    final outer = computed((_) => middle());
+    var runs = 0;
+    final checker = effect(() {
+      outer();
+      runs++;
+    });
+    final reader = effect(() {
+      other();
+      outer();
+    });
+
+    source.set(1);
+    expect(runs, 1);
+    checker();
+    reader();
+  });
+
   test('dirty checking ignores a subscriber that replaced the checker', () {
     final system = _ReplacingSystem();
     expect(system.checkDirty(system.checker.deps!, system.checker), isFalse);

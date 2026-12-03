@@ -419,30 +419,28 @@ abstract class const ReactiveSystem() {
           stack = frame.prev;
           _releaseFrame(frame);
         } else if (sub.subs case final Link subs
-            when checked.flags != .none &&
-                (subs.sub.flags &
-                        (ReactiveFlags.dirty | ReactiveFlags.pending)) !=
-                    .none) {
+            when checked.flags != .none && subs.sub.flags != .none) {
           link = subs;
         } else {
-          // An update detached this node from the checked path; only a stopped
-          // checker needs no rerun.
+          // An update detached or stopped part of the checked path; only a
+          // stopped checker needs no rerun.
           return checked.flags != .none;
         }
+        final parent = link.sub;
         if (dirty) {
           final subs = sub.subs;
           if (update(sub)) {
             if (subs!.nextSub != null) {
               shallowPropagate(subs);
             }
-            sub = link.sub;
+            sub = parent;
             continue;
           }
           dirty = false;
         } else {
           sub.flags &= ~ReactiveFlags.pending;
         }
-        sub = link.sub;
+        sub = parent;
         final nextDep = link.nextDep;
         if (nextDep != null) {
           link = nextDep;
@@ -450,7 +448,10 @@ abstract class const ReactiveSystem() {
         }
       }
 
-      return dirty && sub.flags != .none;
+      // Ending elsewhere means an update rewired the path; recheck the checker.
+      return identical(sub, checked)
+          ? dirty && sub.flags != .none
+          : checked.flags != .none;
     } while (true);
   }
 

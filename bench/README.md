@@ -54,6 +54,8 @@ dart compile exe bench/application_workloads.dart -o /tmp/alien-signals-apps
 
 AOT timings on Apple silicon depend on code layout: identical machine code can
 differ by about 5% after unrelated code moves. Before trusting a small AOT
-difference, compare instruction counts (`/usr/bin/time -l` on macOS reports
-`instructions retired`) or rebuild with unrelated code added and check that the
-difference holds.
+difference, compare instructions per operation or rebuild with unrelated code
+added and check that the difference holds. These harnesses run for a fixed
+time, so a faster build does more work; for instruction counts, call a
+benchmark's `run()` a fixed number of times and divide the
+`instructions retired` total from `/usr/bin/time -l` (macOS) by that count.

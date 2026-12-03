@@ -108,4 +108,44 @@ void main() {
 
     source.set(1);
   });
+
+  test('dirty checking stops for a checker detached by an update', () {
+    final source = signal(0);
+    late Effect stop;
+    Effect? replacement;
+    var stoppedRuns = 0;
+    var outerRuns = 0;
+    var replacementValue = -1;
+
+    final inner = computed((_) {
+      final value = source();
+      if (value == 1) stop();
+      return value;
+    });
+    final outer = computed((_) {
+      outerRuns++;
+      return inner();
+    });
+
+    stop = effect(() {
+      outer();
+      stoppedRuns++;
+      // The replacement subscribes to outer while outer is being checked.
+      return () {
+        replacement = effect(() {
+          replacementValue = outer();
+        });
+      };
+    });
+
+    source.set(1);
+    expect(stoppedRuns, 1);
+    expect(outerRuns, 2);
+    expect(replacementValue, 1);
+
+    source.set(2);
+    expect(stoppedRuns, 1);
+    expect(replacementValue, 2);
+    replacement!();
+  });
 }

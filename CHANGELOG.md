@@ -1,3 +1,20 @@
+## Unreleased
+
+### Performance
+
+- Dirty checks no longer allocate a frame per level: a dependency with a
+  single subscriber is found again through its subscriber link, and other
+  frames are reused. Reads inline into `call()` without carrying the first
+  computation's exception handler. In Dart AOT on Apple silicon, every measured
+  workload is faster than 2.5.0 and executes fewer instructions: deep chains
+  about 8%, wide fan-out about 18%, dashboard and scrolling lists about 7%, and
+  todo, form, page navigation, and store workloads 1–3%.
+
+### Bug Fixes
+
+- Dirty checking stops for an effect that an update stops, instead of
+  recomputing values on its behalf through a subscriber added meanwhile.
+
 ## 2.5.0
 
 ### Performance

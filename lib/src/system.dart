@@ -90,7 +90,28 @@ final class Link({
   var Link? nextDep,
 });
 
-final class Stack<T>({required var T value, var Stack<T>? prev});
+final class Stack({required var Link? value, var Stack? prev});
+
+// Frames released by checkDirty, reused so deep checks do not allocate.
+Stack? _spareFrames;
+
+@pragma('vm:prefer-inline')
+Stack _pushFrame(Link value, Stack? prev) {
+  final frame = _spareFrames;
+  if (frame == null) return Stack(value: value, prev: prev);
+  _spareFrames = frame.prev;
+  return frame
+    ..value = value
+    ..prev = prev;
+}
+
+@pragma('vm:prefer-inline')
+void _releaseFrame(Stack frame) {
+  frame
+    ..value = null
+    ..prev = _spareFrames;
+  _spareFrames = frame;
+}
 
 /// A push-pull propagation engine over a graph of [ReactiveNode]s.
 ///
@@ -255,7 +276,7 @@ abstract class const ReactiveSystem() {
   @pragma('vm:align-loops')
   void propagate(Link link, [bool innerWrite = false]) {
     Link? next = link.nextSub;
-    Stack<Link>? stack;
+    Stack? stack;
     final mark = innerWrite
         ? ReactiveFlags.pending | ReactiveFlags.recursed
         : ReactiveFlags.pending;
@@ -295,7 +316,7 @@ abstract class const ReactiveSystem() {
         if (subSubs != null) {
           final nextSub = (link = subSubs).nextSub;
           if (nextSub != null) {
-            if (next != null) stack = .new(value: next, prev: stack);
+            if (next != null) stack = Stack(value: next, prev: stack);
             next = nextSub;
           }
           continue;
@@ -309,7 +330,7 @@ abstract class const ReactiveSystem() {
       }
 
       if (stack == null) return;
-      link = stack.value;
+      link = stack.value!;
       stack = stack.prev;
       next = link.nextSub;
     } while (true);
@@ -351,7 +372,8 @@ abstract class const ReactiveSystem() {
   /// or `false` if all dependencies are clean.
   @pragma('vm:align-loops')
   bool checkDirty(Link link, ReactiveNode sub) {
-    Stack<Link>? stack;
+    final checked = sub;
+    Stack? stack;
     int checkDepth = 0;
     bool dirty = false;
 
@@ -372,7 +394,10 @@ abstract class const ReactiveSystem() {
         }
       } else if ((flags & (ReactiveFlags.mutable | ReactiveFlags.pending)) ==
           (ReactiveFlags.mutable | ReactiveFlags.pending)) {
-        stack = .new(value: link, prev: stack);
+        // A dependency's only subscriber link is found again from dep.subs.
+        if (link.nextSub != null || link.prevSub != null) {
+          stack = _pushFrame(link, stack);
+        }
         link = dep.deps!;
         sub = dep;
         ++checkDepth;
@@ -388,8 +413,21 @@ abstract class const ReactiveSystem() {
       }
 
       while ((checkDepth--) > 0) {
-        link = stack!.value;
-        stack = stack.prev;
+        final frame = stack;
+        if (frame != null && identical(frame.value!.dep, sub)) {
+          link = frame.value!;
+          stack = frame.prev;
+          _releaseFrame(frame);
+        } else if (sub.subs case final Link subs
+            when (subs.sub.flags &
+                    (ReactiveFlags.dirty | ReactiveFlags.pending)) !=
+                .none) {
+          link = subs;
+        } else {
+          // An update detached this node from the checked path; only a stopped
+          // checker needs no rerun.
+          return checked.flags != .none;
+        }
         if (dirty) {
           final subs = sub.subs;
           if (update(sub)) {

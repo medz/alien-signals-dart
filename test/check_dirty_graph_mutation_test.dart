@@ -1,6 +1,7 @@
 import 'package:alien_signals/alien_signals.dart';
 import 'package:alien_signals/preset.dart' show getActiveSub;
-import 'package:alien_signals/system.dart' show ReactiveFlags, ReactiveNode;
+import 'package:alien_signals/system.dart'
+    show ReactiveFlags, ReactiveNode, ReactiveSystem;
 import 'package:test/test.dart';
 
 void main() {
@@ -148,4 +149,40 @@ void main() {
     expect(replacementValue, 2);
     replacement!();
   });
+
+  test('dirty checking ignores a subscriber that replaced the checker', () {
+    final system = _ReplacingSystem();
+    expect(system.checkDirty(system.checker.deps!, system.checker), isFalse);
+  });
+}
+
+// Updating leaf stops checker and gives middle a pending replacement.
+final class _ReplacingSystem extends ReactiveSystem {
+  _ReplacingSystem() {
+    link(leaf, middle, 0);
+    link(middle, checker, 0);
+  }
+
+  final checker = ReactiveNode(flags: ReactiveFlags.pending);
+  final middle = ReactiveNode(
+    flags: ReactiveFlags.mutable | ReactiveFlags.pending,
+  );
+  final leaf = ReactiveNode(flags: ReactiveFlags.mutable | ReactiveFlags.dirty);
+
+  @override
+  bool update(ReactiveNode node) {
+    if (identical(node, leaf)) {
+      link(middle, ReactiveNode(flags: ReactiveFlags.pending), 0);
+      unlink(checker.deps!, checker);
+      checker.flags = .none;
+    }
+    node.flags = ReactiveFlags.mutable;
+    return true;
+  }
+
+  @override
+  void notify(ReactiveNode node) {}
+
+  @override
+  void unwatched(ReactiveNode node) {}
 }

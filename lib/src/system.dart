@@ -419,9 +419,10 @@ abstract class const ReactiveSystem() {
           stack = frame.prev;
           _releaseFrame(frame);
         } else if (sub.subs case final Link subs
-            when (subs.sub.flags &
-                    (ReactiveFlags.dirty | ReactiveFlags.pending)) !=
-                .none) {
+            when checked.flags != .none &&
+                (subs.sub.flags &
+                        (ReactiveFlags.dirty | ReactiveFlags.pending)) !=
+                    .none) {
           link = subs;
         } else {
           // An update detached this node from the checked path; only a stopped

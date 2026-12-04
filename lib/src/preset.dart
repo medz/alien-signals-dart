@@ -93,6 +93,7 @@ class SignalNode<T>({
   }
 
   /// Commits any pending write, then reads and tracks the value.
+  @pragma('vm:prefer-inline')
   T get() {
     if ((flags & ReactiveFlags.dirty) != .none) {
       if (didUpdate()) {
@@ -156,6 +157,7 @@ class ComputedNode<T>({
   }
 
   /// Recomputes the value if it is stale, then reads and tracks it.
+  @pragma('vm:prefer-inline')
   T get() {
     final flags = this.flags;
     if ((flags & (ReactiveFlags.dirty | ReactiveFlags.pending)) != .none) {
@@ -168,16 +170,7 @@ class ComputedNode<T>({
         this.flags = flags & ~ReactiveFlags.pending;
       }
     } else if (flags == .none) {
-      this.flags = ReactiveFlags.mutable | ReactiveFlags.recursedCheck;
-      final prevSub = setActiveSub(this);
-      try {
-        currentValue = getter(null);
-      } on Object catch (error, stackTrace) {
-        _cacheFailure(error, stackTrace);
-      } finally {
-        activeSub = prevSub;
-        this.flags &= ~ReactiveFlags.recursedCheck;
-      }
+      _firstRun();
     }
 
     final sub = activeSub;
@@ -190,6 +183,21 @@ class ComputedNode<T>({
 
     // Only null needs the runtime check against T.
     return currentValue ?? (null as T);
+  }
+
+  // Kept out of get so the inlined read path has no exception handler.
+  @pragma('vm:never-inline')
+  void _firstRun() {
+    flags = ReactiveFlags.mutable | ReactiveFlags.recursedCheck;
+    final prevSub = setActiveSub(this);
+    try {
+      currentValue = getter(null);
+    } on Object catch (error, stackTrace) {
+      _cacheFailure(error, stackTrace);
+    } finally {
+      activeSub = prevSub;
+      flags &= ~ReactiveFlags.recursedCheck;
+    }
   }
 
   /// Reruns the getter and returns whether the value or error changed.

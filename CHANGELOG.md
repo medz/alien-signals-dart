@@ -1,3 +1,14 @@
+## Unreleased
+
+### Performance
+
+- Dirty checks reuse their stack frames instead of allocating one per level,
+  and reads inline into `call()` without carrying the first computation's
+  exception handler. In Dart AOT on Apple silicon, every measured workload is
+  faster than 2.5.0: wide fan-out about 19%, dynamic dependencies, dashboard,
+  and scrolling lists 6–7%, grid about 5%, deep chains about 2%, and todo,
+  form, page navigation, and store workloads 1–2%.
+
 ## 2.5.0
 
 ### Performance

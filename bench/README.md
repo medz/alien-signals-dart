@@ -40,3 +40,22 @@ The existing width/depth matrix is still available separately:
 ```sh
 dart run bench/propagate.dart
 ```
+
+Application-style workloads (dashboard, scrolling viewport, todo list, form
+validation, page navigation, and store selectors) model how apps use the API,
+including mounting and disposing components. They report microseconds per
+transaction:
+
+```sh
+dart run bench/application_workloads.dart
+dart compile exe bench/application_workloads.dart -o /tmp/alien-signals-apps
+/tmp/alien-signals-apps
+```
+
+AOT timings on Apple silicon depend on code layout: identical machine code can
+differ by about 5% after unrelated code moves. Before trusting a small AOT
+difference, compare instructions per operation or rebuild with unrelated code
+added and check that the difference holds. These harnesses run for a fixed
+time, so a faster build does more work; for instruction counts, call a
+benchmark's `run()` a fixed number of times and divide the
+`instructions retired` total from `/usr/bin/time -l` (macOS) by that count.

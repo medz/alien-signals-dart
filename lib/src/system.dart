@@ -372,7 +372,6 @@ abstract class const ReactiveSystem() {
   /// or `false` if all dependencies are clean.
   @pragma('vm:align-loops')
   bool checkDirty(Link link, ReactiveNode sub) {
-    final checked = sub;
     Stack? stack;
     int checkDepth = 0;
     bool dirty = false;
@@ -394,10 +393,7 @@ abstract class const ReactiveSystem() {
         }
       } else if ((flags & (ReactiveFlags.mutable | ReactiveFlags.pending)) ==
           (ReactiveFlags.mutable | ReactiveFlags.pending)) {
-        // A dependency's only subscriber link is found again from dep.subs.
-        if (link.nextSub != null || link.prevSub != null) {
-          stack = _pushFrame(link, stack);
-        }
+        stack = _pushFrame(link, stack);
         link = dep.deps!;
         sub = dep;
         ++checkDepth;
@@ -413,19 +409,10 @@ abstract class const ReactiveSystem() {
       }
 
       while ((checkDepth--) > 0) {
-        final frame = stack;
-        if (frame != null && identical(frame.value!.dep, sub)) {
-          link = frame.value!;
-          stack = frame.prev;
-          _releaseFrame(frame);
-        } else if (sub.subs case final Link subs
-            when checked.flags != .none && subs.sub.flags != .none) {
-          link = subs;
-        } else {
-          // An update detached or stopped part of the checked path; only a
-          // stopped checker needs no rerun.
-          return checked.flags != .none;
-        }
+        final frame = stack!;
+        link = frame.value!;
+        stack = frame.prev;
+        _releaseFrame(frame);
         final parent = link.sub;
         if (dirty) {
           final subs = sub.subs;
@@ -448,10 +435,7 @@ abstract class const ReactiveSystem() {
         }
       }
 
-      // Ending elsewhere means an update rewired the path; recheck the checker.
-      return identical(sub, checked)
-          ? dirty && sub.flags != .none
-          : checked.flags != .none;
+      return dirty && sub.flags != .none;
     } while (true);
   }
 

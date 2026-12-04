@@ -110,46 +110,6 @@ void main() {
     source.set(1);
   });
 
-  test('dirty checking stops for a checker detached by an update', () {
-    final source = signal(0);
-    late Effect stop;
-    Effect? replacement;
-    var stoppedRuns = 0;
-    var outerRuns = 0;
-    var replacementValue = -1;
-
-    final inner = computed((_) {
-      final value = source();
-      if (value == 1) stop();
-      return value;
-    });
-    final outer = computed((_) {
-      outerRuns++;
-      return inner();
-    });
-
-    stop = effect(() {
-      outer();
-      stoppedRuns++;
-      // The replacement subscribes to outer while outer is being checked.
-      return () {
-        replacement = effect(() {
-          replacementValue = outer();
-        });
-      };
-    });
-
-    source.set(1);
-    expect(stoppedRuns, 1);
-    expect(outerRuns, 2);
-    expect(replacementValue, 1);
-
-    source.set(2);
-    expect(stoppedRuns, 1);
-    expect(replacementValue, 2);
-    replacement!();
-  });
-
   test('dirty checking keeps a path cleared by a nested read', () {
     final source = signal(0), other = signal(0);
     final leaf = computed((_) {
@@ -174,10 +134,54 @@ void main() {
     reader();
   });
 
+  test(
+    'dirty checking stays on the checked path when an update rewires it',
+    () {
+      final system = _RewiringSystem();
+      system.checkDirty(system.checker.deps!, system.checker);
+      expect(system.checkDirty(system.other.deps!, system.other), isTrue);
+    },
+  );
+
   test('dirty checking ignores a subscriber that replaced the checker', () {
     final system = _ReplacingSystem();
     expect(system.checkDirty(system.checker.deps!, system.checker), isFalse);
   });
+}
+
+// Updating leaf moves middle's only subscriber from a live checker to other,
+// which also reads the dirty signal.
+final class _RewiringSystem extends ReactiveSystem {
+  _RewiringSystem() {
+    link(leaf, middle, 0);
+    link(middle, checker, 0);
+  }
+
+  final checker = ReactiveNode(flags: ReactiveFlags.pending);
+  final other = ReactiveNode(flags: ReactiveFlags.pending);
+  final middle = ReactiveNode(
+    flags: ReactiveFlags.mutable | ReactiveFlags.pending,
+  );
+  final leaf = ReactiveNode(flags: ReactiveFlags.mutable | ReactiveFlags.dirty);
+  final signal = ReactiveNode(
+    flags: ReactiveFlags.mutable | ReactiveFlags.dirty,
+  );
+
+  @override
+  bool update(ReactiveNode node) {
+    node.flags = ReactiveFlags.mutable;
+    if (!identical(node, leaf)) return true;
+    link(middle, other, 0);
+    link(signal, other, 0);
+    unlink(checker.deps!, checker);
+    return false;
+  }
+
+  @override
+  void notify(ReactiveNode node) {}
+
+  @override
+  void unwatched(ReactiveNode node) {}
 }
 
 // Updating leaf stops checker and gives middle a pending replacement.

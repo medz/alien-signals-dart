@@ -44,6 +44,18 @@ void main() {
     stop();
   });
 
+  test('a purged dependency does not retain its replacement', () {
+    final useLeft = signal(true);
+    final left = signal(1), right = signal(2);
+    final selected = computed((_) => useLeft() ? left() : right());
+
+    expect(selected(), 1);
+    final retired = (selected as ComputedNode<int>).depsTail!;
+    useLeft.set(false);
+    expect(selected(), 2);
+    expect(retired.prevDep, isNull);
+  });
+
   test('stopping a computed disposes child effects in reverse order', () {
     final disposed = <String>[];
     final value = computed((_) {

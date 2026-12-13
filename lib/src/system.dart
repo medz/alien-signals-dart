@@ -179,17 +179,34 @@ abstract class const ReactiveSystem() {
   /// The implementation maintains two doubly-linked lists:
   /// - deps/depsTail on the subscriber for its dependencies
   /// - subs/subsTail on the dependency for its subscribers
+  @pragma('vm:prefer-inline')
   void link(ReactiveNode dep, ReactiveNode sub, int version) {
     final prevDep = sub.depsTail;
-    if (prevDep != null && identical(prevDep.dep, dep)) {
-      return;
+    final Link? nextDep;
+    if (prevDep == null) {
+      nextDep = sub.deps;
+    } else {
+      if (identical(prevDep.dep, dep)) return;
+      nextDep = prevDep.nextDep;
     }
-    final nextDep = prevDep != null ? prevDep.nextDep : sub.deps;
     if (nextDep != null && identical(nextDep.dep, dep)) {
       nextDep.version = version;
       sub.depsTail = nextDep;
       return;
     }
+    _insertLink(dep, sub, version, prevDep, nextDep);
+  }
+
+  // Reads usually confirm an existing link. Keep allocation off that path.
+  @pragma('vm:never-inline')
+  @pragma('wasm:never-inline')
+  void _insertLink(
+    ReactiveNode dep,
+    ReactiveNode sub,
+    int version,
+    Link? prevDep,
+    Link? nextDep,
+  ) {
     final prevSub = dep.subsTail;
     if (prevSub != null &&
         prevSub.version == version &&
@@ -203,7 +220,6 @@ abstract class const ReactiveSystem() {
       prevDep: prevDep,
       nextDep: nextDep,
       prevSub: prevSub,
-      nextSub: null,
     );
     if (nextDep != null) {
       nextDep.prevDep = newLink;
@@ -230,6 +246,7 @@ abstract class const ReactiveSystem() {
   ///
   /// Returns the next link in the subscriber's dependency list, or `null`
   /// if this was the last dependency.
+  @pragma('vm:prefer-inline')
   Link? unlink(Link link, ReactiveNode sub) {
     final dep = link.dep,
         prevDep = link.prevDep,
@@ -274,6 +291,7 @@ abstract class const ReactiveSystem() {
   /// The propagation stops at non-mutable nodes (like effects) or when
   /// circular dependencies are detected.
   @pragma('vm:align-loops')
+  @pragma('vm:prefer-inline')
   void propagate(Link link, [bool innerWrite = false]) {
     Link? next = link.nextSub;
     Stack? stack;
@@ -345,14 +363,16 @@ abstract class const ReactiveSystem() {
   /// Typically called after successful updates to notify immediate subscribers
   /// that their dependency has changed.
   @pragma('vm:align-loops')
+  @pragma('dart2js:tryInline')
   void shallowPropagate(Link link) {
     Link? curr = link;
     do {
       final sub = curr!.sub, flags = sub.flags;
-      if ((flags & (ReactiveFlags.dirty | ReactiveFlags.pending)) == .pending) {
+      if ((flags & ReactiveFlags.pending) != .none &&
+          (flags & ReactiveFlags.dirty) == .none) {
         sub.flags = flags | ReactiveFlags.dirty;
-        if ((flags & (ReactiveFlags.watching | ReactiveFlags.recursedCheck)) ==
-            .watching) {
+        if ((flags & ReactiveFlags.watching) != .none &&
+            (flags & ReactiveFlags.recursedCheck) == .none) {
           notify(sub);
         }
       }
@@ -371,72 +391,68 @@ abstract class const ReactiveSystem() {
   /// Returns `true` if any dependency has changed, requiring [sub] to update,
   /// or `false` if all dependencies are clean.
   @pragma('vm:align-loops')
+  @pragma('vm:prefer-inline')
   bool checkDirty(Link link, ReactiveNode sub) {
     Stack? stack;
-    int checkDepth = 0;
-    bool dirty = false;
-
-    top:
-    do {
-      final dep = link.dep, flags = dep.flags;
-
-      if ((sub.flags & ReactiveFlags.dirty) != .none) {
-        dirty = true;
-      } else if ((flags & (ReactiveFlags.mutable | ReactiveFlags.dirty)) ==
-          (ReactiveFlags.mutable | ReactiveFlags.dirty)) {
-        final subs = dep.subs;
-        if (update(dep)) {
-          if (subs!.nextSub != null) {
-            shallowPropagate(subs);
-          }
+    scan:
+    while (true) {
+      var dirty = false;
+      while (true) {
+        if ((sub.flags & ReactiveFlags.dirty) != .none) {
           dirty = true;
+          break;
         }
-      } else if ((flags & (ReactiveFlags.mutable | ReactiveFlags.pending)) ==
-          (ReactiveFlags.mutable | ReactiveFlags.pending)) {
-        stack = _pushFrame(link, stack);
-        link = dep.deps!;
-        sub = dep;
-        ++checkDepth;
-        continue;
-      }
-
-      if (!dirty) {
-        final nextDep = link.nextDep;
-        if (nextDep != null) {
-          link = nextDep;
+        final dep = link.dep, flags = dep.flags;
+        if ((flags & ReactiveFlags.dirty) != .none &&
+            (flags & ReactiveFlags.mutable) != .none) {
+          dirty = _updateAndPropagate(dep);
+          if (dirty) break;
+        } else if ((flags & ReactiveFlags.pending) != .none &&
+            (flags & ReactiveFlags.mutable) != .none) {
+          stack = _pushFrame(link, stack);
+          link = dep.deps!;
+          sub = dep;
           continue;
         }
+        final next = link.nextDep;
+        if (next == null) break;
+        link = next;
       }
 
-      while ((checkDepth--) > 0) {
-        final frame = stack!;
+      // Updates may rewire the graph. Return along the original path.
+      while (stack != null) {
+        final frame = stack;
         link = frame.value!;
         stack = frame.prev;
         _releaseFrame(frame);
-        final parent = link.sub;
+        final child = sub;
+        sub = link.sub;
         if (dirty) {
-          final subs = sub.subs;
-          if (update(sub)) {
-            if (subs!.nextSub != null) {
-              shallowPropagate(subs);
-            }
-            sub = parent;
-            continue;
-          }
-          dirty = false;
+          dirty = _updateAndPropagate(child);
+          if (dirty) continue;
         } else {
-          sub.flags &= ~ReactiveFlags.pending;
+          child.flags &= ~ReactiveFlags.pending;
         }
-        sub = parent;
-        final nextDep = link.nextDep;
-        if (nextDep != null) {
-          link = nextDep;
-          continue top;
+        final next = link.nextDep;
+        if (next != null) {
+          link = next;
+          continue scan;
         }
       }
 
       return dirty && sub.flags != .none;
-    } while (true);
+    }
+  }
+
+  @pragma('vm:prefer-inline')
+  @pragma('dart2js:tryInline')
+  @pragma('wasm:prefer-inline')
+  bool _updateAndPropagate(ReactiveNode node) {
+    // User code can detach the current subscriber during update.
+    final subs = node.subs;
+    final changed = update(node);
+    if (changed && subs!.nextSub != null) shallowPropagate(subs);
+    return changed;
   }
 
   /// Validates that a link belongs to a node's dependency list.

@@ -6,7 +6,7 @@ import 'preset.dart'
         setActiveSub,
         activeSub,
         runDepth,
-        link,
+        system,
         hasChildEffect,
         SignalNode,
         ComputedNode,
@@ -137,12 +137,12 @@ Effect effect<T>(EffectCallback<T> fn) {
       ),
       prevSub = setActiveSub(e);
   if (prevSub != null) _own(e, prevSub);
+  final prevDepth = runDepth++;
   try {
-    ++runDepth;
     e.cleanup = e.runEffect();
     return e;
   } finally {
-    --runDepth;
+    runDepth = prevDepth;
     activeSub = prevSub;
     e.flags &= ~ReactiveFlags.recursedCheck;
   }
@@ -171,6 +171,6 @@ EffectScope effectScope(void Function() fn) {
 
 /// Makes [parent] dispose [child] when it reruns or stops.
 void _own(ReactiveNode child, ReactiveNode parent) {
-  link(child, parent, 0);
+  system.link(child, parent, 0);
   parent.flags |= hasChildEffect;
 }

@@ -8,7 +8,7 @@ import 'preset.dart'
         runDepth,
         system,
         hasChildEffect,
-        SignalNode,
+        createSignalNode,
         ComputedNode,
         EffectNode,
         EffectScopeNode,
@@ -90,13 +90,7 @@ abstract interface class EffectScope {
 @pragma('vm:prefer-inline')
 @pragma('dart2js:tryInline')
 @pragma('wasm:prefer-inline')
-WritableSignal<T> signal<T>(T initialValue) {
-  return SignalNode(
-    flags: .mutable,
-    currentValue: initialValue,
-    pendingValue: initialValue,
-  );
-}
+WritableSignal<T> signal<T>(T initialValue) => createSignalNode(initialValue);
 
 /// Creates a cached value derived by [getter] from other signals.
 ///

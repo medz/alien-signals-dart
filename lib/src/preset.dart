@@ -1,19 +1,29 @@
-import 'package:alien_signals/system.dart';
-
 import 'surface.dart'
     show Signal, WritableSignal, Computed, Effect, EffectScope;
+import 'system.dart';
 
 /// Version stamped on links, advanced by every rerun of an effect or computed.
 int cycle = 0;
+
+// The VM can keep these nesting counters unboxed. Keep cycle separate so
+// tracking a read doesn't require a lookup of the scheduling state.
+final class _Depths {
+  int effects = 0;
+  int batches = 0;
+}
+
+final _depths = _Depths();
 
 /// Current depth of nested effect callback execution.
 ///
 /// Incremented by effect runs, not by standalone computed evaluation. When
 /// greater than 0, writes should be treated as inner writes during propagation.
-int runDepth = 0;
+int get runDepth => _depths.effects;
+set runDepth(int value) => _depths.effects = value;
 
 /// Depth of nested batches; effects wait while it is greater than 0.
-int batchDepth = 0;
+int get batchDepth => _depths.batches;
+set batchDepth(int value) => _depths.batches = value;
 
 /// The running node that reads are linked to, if any.
 ReactiveNode? activeSub;
@@ -81,33 +91,55 @@ abstract class _ValueNode<T>({required super.flags})
   }
 }
 
+@pragma('vm:prefer-inline')
+SignalNode<T> createSignalNode<T>(T value) => SignalNode._(value);
+
 /// A writable value of type [T].
 ///
 /// Writes are held as pending and committed on the next read, so a value that
 /// is restored before anyone reads it counts as unchanged.
-class SignalNode<T>({
-  required super.flags,
+class SignalNode<T> extends _ValueNode<T> implements WritableSignal<T> {
+  SignalNode({
+    required super.flags,
+    required this.currentValue,
+    required this.pendingValue,
+  }) : _plainStorage = false;
+
+  // Only this constructor guarantees a plain pending field. Subclasses can
+  // override its setter, and identical writes must never invoke that setter.
+  SignalNode._(this.currentValue)
+    : pendingValue = currentValue,
+      _plainStorage = true,
+      super(flags: .mutable);
 
   /// The committed value.
-  required var T currentValue,
+  T currentValue;
 
   /// The latest written value, committed by the next update.
-  required var T pendingValue,
-}) extends _ValueNode<T> implements WritableSignal<T> {
+  T pendingValue;
+
+  final bool _plainStorage;
+
   /// Writes [newValue] and, outside a batch, runs the affected effects.
   ///
   /// Does nothing if [newValue] is identical to the pending value.
   @override
   @pragma('vm:prefer-inline')
   void set(T newValue) {
-    if (!identical(pendingValue, newValue)) {
+    // A read compares the last write with the committed value. Preserve the
+    // earlier zero on runtimes where identical ignores its sign.
+    if (_plainStorage &&
+        !identical(0.0, -0.0) &&
+        flags == (ReactiveFlags.mutable | ReactiveFlags.dirty) &&
+        subs == null) {
       pendingValue = newValue;
-      flags = ReactiveFlags.mutable | ReactiveFlags.dirty;
-      if (subs case final Link subs) {
-        propagate(subs, runDepth > 0);
-        if (batchDepth == 0) flush();
-      }
+      return;
     }
+    if (identical(newValue, pendingValue)) return;
+    pendingValue = newValue;
+    flags = ReactiveFlags.mutable | ReactiveFlags.dirty;
+    final first = subs;
+    if (first != null) system._propagateWrite(first);
   }
 
   /// Commits any pending write, then reads and tracks the value.
@@ -297,6 +329,7 @@ class EffectNode<T>({
   @pragma('vm:prefer-inline')
   EffectCleanup? runEffect() {
     final result = fn();
+    if (result == null) return null;
     // `is Function` cheaply rejects the common non-closure results.
     return result is Function && result is EffectCleanup ? result : null;
   }
@@ -313,6 +346,21 @@ class EffectNode<T>({
 ///
 /// {@example /example/preset_playground.dart#wrappers}
 class const PresetReactiveSystem() extends ReactiveSystem {
+  @pragma('vm:prefer-inline')
+  void _propagateWrite(Link first) {
+    final last = propagateDeferringLast(first, runDepth > 0);
+    // Only an unowned effect can start an empty flush directly. Any earlier
+    // work, including a watching parent, must run in queue order.
+    if (last != null) {
+      if (batchDepth == 0 && queuedEffects == null && last.subs == null) {
+        _runEffects(_prepareNotification(last));
+        return;
+      }
+      notify(last);
+    }
+    if (batchDepth == 0) flush();
+  }
+
   /// Updates [node] and returns whether its value changed.
   @override
   @pragma('vm:prefer-inline')
@@ -328,13 +376,19 @@ class const PresetReactiveSystem() extends ReactiveSystem {
     };
   }
 
+  @pragma('vm:prefer-inline')
+  LinkedEffect _prepareNotification(ReactiveNode node) {
+    final effect = node as LinkedEffect;
+    effect.nextEffect = null;
+    effect.flags &= ~ReactiveFlags.watching;
+    return effect;
+  }
+
   /// Queues [effect] for [flush], after any watching parent effects.
   @override
   @pragma('vm:prefer-inline')
   void notify(ReactiveNode effect) {
-    final tail = effect as LinkedEffect;
-    tail.nextEffect = null;
-    tail.flags &= ~ReactiveFlags.watching;
+    final tail = _prepareNotification(effect);
     final owner = tail.subs;
     final head = owner == null ? tail : _queueParents(tail, owner);
     final last = queuedEffectsTail;
@@ -458,21 +512,20 @@ void trigger(void Function() fn) {
 }
 
 /// Reruns a queued effect if a dependency changed, else resumes watching.
-void run(EffectNode e) => _runEffects(e);
+void run(EffectNode e) => _runEffects(e, drain: false);
 
 /// Runs all queued effects in order.
 ///
 /// If one throws, the rest leave the queue and wait for their next change.
-void flush() => _runEffects(null);
+void flush() => _runEffects(_take());
 
 // A direct run leaves the queue alone. A flush takes the next effect only
 // after the callback, which can enqueue more work or flush it recursively.
-void _runEffects(EffectNode? single) {
+@pragma('vm:prefer-inline')
+void _runEffects(LinkedEffect? first, {bool drain = true}) {
   try {
-    do {
-      final e = single ?? (queuedEffects as EffectNode?);
-      if (e == null) return;
-      if (single == null) _dequeue(e);
+    for (var node = first; node != null; node = drain ? _take() : null) {
+      final e = node as EffectNode;
       if (!_prepareRun(e)) continue;
       e.depsTail = null;
       e.flags = ReactiveFlags.watching | ReactiveFlags.recursedCheck;
@@ -487,9 +540,9 @@ void _runEffects(EffectNode? single) {
         e.flags &= ~ReactiveFlags.recursedCheck;
         purgeDeps(e);
       }
-    } while (single == null);
+    }
   } catch (_) {
-    if (single == null) _resetQueue();
+    if (drain) _resetQueue();
     rethrow;
   }
 }
@@ -524,7 +577,9 @@ bool _prepareRun(EffectNode e) {
 }
 
 @pragma('vm:prefer-inline')
-void _dequeue(EffectNode effect) {
+LinkedEffect? _take() {
+  final effect = queuedEffects;
+  if (effect == null) return null;
   final next = effect.nextEffect;
   queuedEffects = next;
   if (next != null) {
@@ -532,6 +587,7 @@ void _dequeue(EffectNode effect) {
   } else {
     queuedEffectsTail = null;
   }
+  return effect;
 }
 
 /// Stops [node], disposing its dependencies and running any effect cleanup.

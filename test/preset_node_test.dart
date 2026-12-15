@@ -3,6 +3,18 @@ import 'package:alien_signals/preset.dart';
 import 'package:alien_signals/system.dart';
 import 'package:test/test.dart';
 
+class _RecordingSignal extends SignalNode<int> {
+  _RecordingSignal() : super(flags: .mutable, currentValue: 0, pendingValue: 0);
+
+  final writes = <int>[];
+
+  @override
+  set pendingValue(int value) {
+    writes.add(value);
+    super.pendingValue = value;
+  }
+}
+
 void main() {
   test('preset nodes are the public handles', () {
     final WritableSignal<int> source = SignalNode(
@@ -19,10 +31,31 @@ void main() {
     source.set(2);
     expect(doubled(), 4);
 
-    expect(signal(0), isA<SignalNode<int>>());
+    expect(signal(0).runtimeType, SignalNode<int>);
     expect(computed((_) => 0), isA<ComputedNode<int>>());
     expect(effect(() {}), isA<EffectNode>());
     expect(effectScope(() {}), isA<EffectScopeNode>());
+  });
+
+  test(
+    'unread writes skip identical values before invoking a custom setter',
+    () {
+      final source = _RecordingSignal()
+        ..set(1)
+        ..set(1)
+        ..set(2);
+
+      expect(source.writes, [1, 2]);
+      expect(source.currentValue, 0);
+      expect(source(), 2);
+    },
+  );
+
+  test('unread writes respect identical for signed zeros', () {
+    final source = signal(1.0)
+      ..set(-0.0)
+      ..set(0.0);
+    expect(source().isNegative, identical(-0.0, 0.0));
   });
 
   test('first computed run keeps repeated reads deduplicated', () {

@@ -90,27 +90,36 @@ final class Link({
   var Link? nextDep,
 });
 
-final class Stack({required var Link? value, var Stack? prev});
+final class Stack({required var Link? value, var Stack? prev}) {
+  Stack? next;
+}
 
-// Frames released by checkDirty, reused so deep checks do not allocate.
+// Reuse whole paths. A nested check takes a separate path while its caller
+// is still traversing one. Only idle roots use prev to link the free list.
 Stack? _spareFrames;
 
 @pragma('vm:prefer-inline')
 Stack _pushFrame(Link value, Stack? prev) {
+  if (prev != null) {
+    final frame = prev.next ??= Stack(value: null, prev: prev);
+    frame.value = value;
+    return frame;
+  }
   final frame = _spareFrames;
-  if (frame == null) return Stack(value: value, prev: prev);
+  if (frame == null) return Stack(value: value);
   _spareFrames = frame.prev;
   return frame
-    ..value = value
-    ..prev = prev;
+    ..prev = null
+    ..value = value;
 }
 
 @pragma('vm:prefer-inline')
 void _releaseFrame(Stack frame) {
-  frame
-    ..value = null
-    ..prev = _spareFrames;
-  _spareFrames = frame;
+  frame.value = null;
+  if (frame.prev == null) {
+    frame.prev = _spareFrames;
+    _spareFrames = frame;
+  }
 }
 
 /// A push-pull propagation engine over a graph of [ReactiveNode]s.
@@ -290,68 +299,10 @@ abstract class const ReactiveSystem() {
   ///
   /// The propagation stops at non-mutable nodes (like effects) or when
   /// circular dependencies are detected.
-  @pragma('vm:align-loops')
   @pragma('vm:prefer-inline')
   void propagate(Link link, [bool innerWrite = false]) {
-    Link? next = link.nextSub;
-    Stack? stack;
-    final mark = innerWrite
-        ? ReactiveFlags.pending | ReactiveFlags.recursed
-        : ReactiveFlags.pending;
-
-    do {
-      final sub = link.sub;
-      ReactiveFlags flags = sub.flags;
-
-      if ((flags &
-              (ReactiveFlags.recursedCheck |
-                  ReactiveFlags.recursed |
-                  ReactiveFlags.dirty |
-                  ReactiveFlags.pending)) ==
-          .none) {
-        sub.flags = flags | mark;
-      } else if ((flags &
-              (ReactiveFlags.recursedCheck | ReactiveFlags.recursed)) ==
-          .none) {
-        flags = .none;
-      } else if ((flags & ReactiveFlags.recursedCheck) == .none) {
-        sub.flags = (flags & ~ReactiveFlags.recursed) | ReactiveFlags.pending;
-      } else if ((flags & (ReactiveFlags.dirty | ReactiveFlags.pending)) ==
-              .none &&
-          isValidLink(link, sub)) {
-        sub.flags = flags | (ReactiveFlags.recursed | ReactiveFlags.pending);
-        flags &= ReactiveFlags.mutable;
-      } else {
-        flags = .none;
-      }
-
-      if ((flags & ReactiveFlags.watching) != .none) {
-        notify(sub);
-      }
-
-      if ((flags & ReactiveFlags.mutable) != .none) {
-        final subSubs = sub.subs;
-        if (subSubs != null) {
-          final nextSub = (link = subSubs).nextSub;
-          if (nextSub != null) {
-            if (next != null) stack = Stack(value: next, prev: stack);
-            next = nextSub;
-          }
-          continue;
-        }
-      }
-
-      if (next != null) {
-        link = next;
-        next = link.nextSub;
-        continue;
-      }
-
-      if (stack == null) return;
-      link = stack.value!;
-      stack = stack.prev;
-      next = link.nextSub;
-    } while (true);
+    final last = propagateDeferringLast(link, innerWrite);
+    if (last != null) notify(last);
   }
 
   /// Propagates changes to immediate subscribers only.
@@ -363,6 +314,7 @@ abstract class const ReactiveSystem() {
   /// Typically called after successful updates to notify immediate subscribers
   /// that their dependency has changed.
   @pragma('vm:align-loops')
+  @pragma('vm:prefer-inline')
   @pragma('dart2js:tryInline')
   void shallowPropagate(Link link) {
     Link? curr = link;
@@ -470,5 +422,79 @@ abstract class const ReactiveSystem() {
       link = link.prevDep;
     }
     return false;
+  }
+}
+
+// Both callers use the same traversal. A terminal watcher can be handed
+// back after the graph is marked. The caller must deliver its notification.
+extension DeferredNotification on ReactiveSystem {
+  @pragma('vm:align-loops')
+  @pragma('vm:prefer-inline')
+  ReactiveNode? propagateDeferringLast(Link link, bool innerWrite) {
+    Link? next = link.nextSub;
+    Stack? stack;
+    final mark = innerWrite
+        ? ReactiveFlags.pending | ReactiveFlags.recursed
+        : ReactiveFlags.pending;
+
+    do {
+      final sub = link.sub;
+      ReactiveFlags flags = sub.flags;
+
+      if ((flags &
+              (ReactiveFlags.recursedCheck |
+                  ReactiveFlags.recursed |
+                  ReactiveFlags.dirty |
+                  ReactiveFlags.pending)) ==
+          .none) {
+        sub.flags = flags | mark;
+      } else if ((flags &
+              (ReactiveFlags.recursedCheck | ReactiveFlags.recursed)) ==
+          .none) {
+        flags = .none;
+      } else if ((flags & ReactiveFlags.recursedCheck) == .none) {
+        sub.flags = (flags & ~ReactiveFlags.recursed) | ReactiveFlags.pending;
+      } else if ((flags & (ReactiveFlags.dirty | ReactiveFlags.pending)) ==
+              .none &&
+          isValidLink(link, sub)) {
+        sub.flags = flags | (ReactiveFlags.recursed | ReactiveFlags.pending);
+        flags &= ReactiveFlags.mutable;
+      } else {
+        flags = .none;
+      }
+
+      if ((flags & ReactiveFlags.watching) != .none) {
+        // Only hand a watcher to the caller after every branch is marked.
+        if (next == null &&
+            stack == null &&
+            (flags & ReactiveFlags.mutable) == .none) {
+          return sub;
+        }
+        notify(sub);
+      }
+
+      if ((flags & ReactiveFlags.mutable) != .none) {
+        final subSubs = sub.subs;
+        if (subSubs != null) {
+          final nextSub = (link = subSubs).nextSub;
+          if (nextSub != null) {
+            if (next != null) stack = Stack(value: next, prev: stack);
+            next = nextSub;
+          }
+          continue;
+        }
+      }
+
+      if (next != null) {
+        link = next;
+        next = link.nextSub;
+        continue;
+      }
+
+      if (stack == null) return null;
+      link = stack.value!;
+      stack = stack.prev;
+      next = link.nextSub;
+    } while (true);
   }
 }

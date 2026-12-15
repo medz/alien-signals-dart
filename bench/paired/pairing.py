@@ -54,6 +54,8 @@ def design(names, seed, quick, sizes):
 
 def validate(plan, samples):
     """Check plan, non-overlap, and cumulative outputs for all four replicas."""
+    if len(samples) != sum(len(slots) for _, _, _, slots in plan):
+        raise ValueError('unexpected sample count')
     rows = iter(samples)
     last = 0
     for name, n, _, slots in plan:
@@ -73,8 +75,6 @@ def validate(plan, samples):
                 raise ValueError(f'{name}: unequal output')
             if i % 8 == 7 and len(set(cursors)) != 1:
                 raise ValueError(f'{name}: unequal inputs')
-    if next(rows, None) is not None:
-        raise ValueError('extra samples')
 
 
 def reversed_roles(launch):

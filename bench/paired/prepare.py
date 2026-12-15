@@ -97,8 +97,13 @@ def jit_library(source, folder, alias):
         path.write_text(expand_constructors(file.read_text()).replace(ALIEN, alias))
 
 
-def graphs(peer, package=ALIEN, only=None, *, system=False):
-    code = (HERE / ('listeners.dart' if system else 'graphs.dart')).read_text()
+def template(inputs, name):
+    # Match code across lines even when the checkout uses CRLF.
+    return inputs[name].decode().replace('\r\n', '\n')
+
+
+def graphs(inputs, peer, package=ALIEN, only=None, *, system=False):
+    code = template(inputs, 'listeners.dart' if system else 'graphs.dart')
     if only:
         code = re.sub(r"^  '(\w+)': .*\n",
                       lambda m: m[0] if m[1] in only else '', code, flags=re.M)
@@ -148,15 +153,15 @@ def graphs(peer, package=ALIEN, only=None, *, system=False):
     return code
 
 
-def copy_shared(folder):
+def copy_shared(folder, inputs):
     folder.mkdir(parents=True, exist_ok=True)
     for name in ('clock.dart', 'work.dart'):
-        shutil.copyfile(HERE / name, folder / name)
+        (folder / name).write_bytes(inputs[name])
 
 
-def prepare_jit(root, dn, source, roles, names, *, system=False):
+def prepare_jit(root, dn, source, inputs, roles, names, *, system=False):
     test = root / 'test'
-    copy_shared(test)
+    copy_shared(test, inputs)
     (root / 'pubspec.yaml').write_text(PUB + '''dependencies:
   dartnative: ^1.0.0
 dev_dependencies:
@@ -168,10 +173,10 @@ dev_dependencies:
             dest = root / 'lib' / key
             jit_library(source, dest, package)
             if system:
-                fixed = (HERE / 'fixed_signal.dart').read_text()
+                fixed = template(inputs, 'fixed_signal.dart')
                 (dest / 'fixed_signal.dart').write_text(fixed.replace(ALIEN, package))
-        (test / f'{key}.dart').write_text(graphs(role, package, names, system=system))
-    host = (HERE / 'host.dart.in').read_text()
+        (test / f'{key}.dart').write_text(graphs(inputs, role, package, names, system=system))
+    host = template(inputs, 'host.dart.in')
     (test / 'ab_test.dart').write_text(host)
     (test / 'ba_test.dart').write_text(host.replace(
         "import 'a.dart' as a;\nimport 'b.dart' as b;",
@@ -179,9 +184,9 @@ dev_dependencies:
     command(dn, 'pub', 'get', '--offline', cwd=root)
 
 
-def prepare_aot(root, dart, source, role):
-    copy_shared(root / 'bin')
-    worker = (HERE / 'worker.dart').read_text()
+def prepare_aot(root, dart, source, inputs, role):
+    copy_shared(root / 'bin', inputs)
+    worker = template(inputs, 'worker.dart')
     spec = PUB.replace('^3.12.0', '^3.13.0')
     if role == 'candidate':
         spec = spec.replace('signals_pair', 'alien_signals')
@@ -197,9 +202,9 @@ def prepare_aot(root, dart, source, role):
     command(dart, 'pub', 'get', '--offline', cwd=root)
 
 
-def compile_aot(root, dart, role, name, names):
+def compile_aot(root, dart, inputs, role, name, names):
     (root / 'bin/graphs.dart').write_text(graphs(
-        role, only=names if name in ('all', 'audit') else [name]))
+        inputs, role, only=names if name in ('all', 'audit') else [name]))
     args = ['-DAUDIT=true'] if name == 'audit' else []
     command(dart, 'compile', 'exe', *args, 'bin/worker.dart', '-o', name, cwd=root)
     return digest(root / name)

@@ -1,6 +1,7 @@
 """Paired public-API benchmarks. Run from the package checkout with Python 3.9+."""
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import platform
@@ -108,7 +109,10 @@ def main():
     if quick and len(targets) != 1:
         parser.error('select one peer per daily check')
     suite = 'system' if args.system else 'preset'
-    sizes = json.loads((HERE / ('listener_sizes.json' if args.system else 'sizes.json')).read_text())
+    # Generate every audit and timed build from the same bytes we hash.
+    inputs = {p.name: p.read_bytes() for p in HERE.iterdir()
+              if p.is_file() and p.suffix in ('.dart', '.in', '.json', '.py', '.md')}
+    sizes = json.loads(inputs['listener_sizes.json' if args.system else 'sizes.json'])
     names = list(sizes) if args.system or args.full else DAILY
     if args.cases is not None:
         names = args.cases.split(',')
@@ -141,7 +145,7 @@ def main():
                 seed=args.seed, candidate=snapshot(source),
                 peers=peers, names=names, platform=platform.platform(),
                 runtime=command(tool, '--version').strip(),
-                sources={f.name: digest(f) for f in HERE.iterdir() if f.is_file() and f.name != 'README.md'},
+                sources={name: hashlib.sha256(data).hexdigest() for name, data in inputs.items()},
                 warm=4, blocks=4 if quick else 8)
     save(out / 'schedule.json', schedule)
     meta['schedule'] = digest(out / 'schedule.json')
@@ -155,7 +159,7 @@ def main():
                            ('reverse', ('native', 'candidate')),
                            ('same', ('candidate', 'candidate'))]:
             folder = build / tag
-            prepare_jit(folder, tool, source, roles, names, system=args.system)
+            prepare_jit(folder, tool, source, inputs, roles, names, system=args.system)
             builds[tag] = {str(p.relative_to(folder)): digest(p)
                            for p in folder.rglob('*') if p.is_file() and '.dart_tool' not in p.parts}
             for order in ('ab', 'ba'):
@@ -166,11 +170,11 @@ def main():
     else:
         for role in ('candidate', *targets):
             folder = build / role
-            prepare_aot(folder, tool, source, role)
+            prepare_aot(folder, tool, source, inputs, role)
             builds[role] = {'pubspec.lock': digest(folder / 'pubspec.lock')}
             binaries = ['audit', 'all'] if quick else ['audit', 'all', *names]
             for binary in binaries:
-                builds[role][binary] = compile_aot(folder, tool, role, binary, names)
+                builds[role][binary] = compile_aot(folder, tool, inputs, role, binary, names)
                 if binary == 'audit':
                     audit[role] = json.loads(command(folder / binary))
             print('Built', role, flush=True)
@@ -183,7 +187,8 @@ def main():
             raise ValueError(f'{tag}: different delivery traces {differences}')
     print('Event audit passed for', len(names), 'graphs', flush=True)
 
-    with (out / 'raw.jsonl').open('x') as log:
+    pending = out / 'raw.jsonl.partial'
+    with pending.open('x') as log:
         for seq, (mode, launch, plan, order) in enumerate(schedule):
             for tag in order:
                 started = time.time()
@@ -201,6 +206,7 @@ def main():
                 print(seq + 1, '/', len(schedule), mode, launch, flush=True)
     if quick and os.name == 'posix':
         signal.alarm(0)
+    pending.rename(out / 'raw.jsonl')
     print('Completed', len(schedule) * len(peers), 'paired launches', flush=True)
     analyze(out)
 

@@ -38,6 +38,8 @@ These results describe the cost of the synchronous contract.
 * Freeze all candidate Dart sources in the output directory before building
   either side. The 3.12 test host needs constructor syntax expanded in generated
   copies. The independent 3.14 AOT build uses the original library files.
+* Read the workload templates, shared Dart code and sizes once per run. Hash
+  that snapshot and use it for every audit and timed build.
 * Emit direct calls from graphs.dart. There is no dynamic adapter around reads,
   writes or computed callbacks. In a separate build compare initial events,
   128 transactions, observer IDs, values, getter counts at each setter return
@@ -68,10 +70,11 @@ Use four warm-up and four recorded blocks per start. Each segment uses about
 one eighth of the full count, rounded up to a multiple of 64. All selected
 graphs still pass the event audit before any timed work.
 
-The POSIX alarm covers setup and sampling together for 60 seconds. An
-interruption invalidates the recording. Keep every completed block of a
-complete run. Daily results are descriptive and never trigger an automatic
-retry, a larger suite or a ranking.
+The POSIX alarm covers setup and sampling together for 60 seconds. The runner
+renames `raw.jsonl.partial` to `raw.jsonl` only after cancelling the alarm.
+Replay ignores interrupted recordings. Keep every block of a complete run.
+Daily results are descriptive and never trigger an automatic retry, a larger
+suite or a ranking.
 
 ## Full schedule
 

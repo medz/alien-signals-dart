@@ -13,4 +13,4 @@
 /// @docImport 'src/system.dart';
 library;
 
-export 'src/system.dart' hide Stack;
+export 'src/system.dart' show Link, ReactiveFlags, ReactiveNode, ReactiveSystem;

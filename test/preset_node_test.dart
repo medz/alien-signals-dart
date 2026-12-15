@@ -3,6 +3,18 @@ import 'package:alien_signals/preset.dart';
 import 'package:alien_signals/system.dart';
 import 'package:test/test.dart';
 
+class _RecordingSignal extends SignalNode<int> {
+  _RecordingSignal() : super(flags: .mutable, currentValue: 0, pendingValue: 0);
+
+  final writes = <int>[];
+
+  @override
+  set pendingValue(int value) {
+    writes.add(value);
+    super.pendingValue = value;
+  }
+}
+
 void main() {
   test('preset nodes are the public handles', () {
     final WritableSignal<int> source = SignalNode(
@@ -19,10 +31,31 @@ void main() {
     source.set(2);
     expect(doubled(), 4);
 
-    expect(signal(0), isA<SignalNode<int>>());
+    expect(signal(0).runtimeType, SignalNode<int>);
     expect(computed((_) => 0), isA<ComputedNode<int>>());
     expect(effect(() {}), isA<EffectNode>());
     expect(effectScope(() {}), isA<EffectScopeNode>());
+  });
+
+  test(
+    'unread writes skip identical values before invoking a custom setter',
+    () {
+      final source = _RecordingSignal()
+        ..set(1)
+        ..set(1)
+        ..set(2);
+
+      expect(source.writes, [1, 2]);
+      expect(source.currentValue, 0);
+      expect(source(), 2);
+    },
+  );
+
+  test('unread writes respect identical for signed zeros', () {
+    final source = signal(1.0)
+      ..set(-0.0)
+      ..set(0.0);
+    expect(source().isNegative, identical(-0.0, 0.0));
   });
 
   test('first computed run keeps repeated reads deduplicated', () {
@@ -42,6 +75,35 @@ void main() {
     }
     expect(links, 2);
     stop();
+  });
+
+  test('a purged dependency does not retain its replacement', () {
+    final useLeft = signal(true);
+    final left = signal(1), right = signal(2);
+    final selected = computed((_) => useLeft() ? left() : right());
+
+    expect(selected(), 1);
+    final retired = (selected as ComputedNode<int>).depsTail!;
+    useLeft.set(false);
+    expect(selected(), 2);
+    expect(retired.prevDep, isNull);
+  });
+
+  test('a nested purge during cleanup keeps the live dependency', () {
+    final enabled = signal(true), extra = signal(2);
+    late final Computed<int> selected;
+    void cleanup() => purgeDeps(selected as ReactiveNode);
+    final child = computed((_) {
+      effect(() => cleanup);
+      return 1;
+    });
+    selected = computed((_) => enabled() ? child() + extra() : 0);
+
+    expect(selected(), 3);
+    enabled.set(false);
+    expect(selected(), 0);
+    enabled.set(true);
+    expect(selected(), 3);
   });
 
   test('stopping a computed disposes child effects in reverse order', () {

@@ -1,3 +1,18 @@
+## Unreleased
+
+### Performance
+
+- Coalesce pending writes to unobserved signals created by `signal()` on
+  runtimes that distinguish signed zeros. Custom `SignalNode` setters still
+  skip identical writes.
+- Reuse dirty-check paths and let a final unowned watcher start an otherwise
+  empty flush after all branches are marked.
+
+### Fixes
+
+- Detach retired links when a computed value switches branches and keep live
+  dependencies intact if a cleanup purges the remaining links.
+
 ## 2.5.1
 
 ### Performance

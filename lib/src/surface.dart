@@ -6,9 +6,9 @@ import 'preset.dart'
         setActiveSub,
         activeSub,
         runDepth,
-        link,
+        system,
         hasChildEffect,
-        SignalNode,
+        createSignalNode,
         ComputedNode,
         EffectNode,
         EffectScopeNode,
@@ -90,13 +90,7 @@ abstract interface class EffectScope {
 @pragma('vm:prefer-inline')
 @pragma('dart2js:tryInline')
 @pragma('wasm:prefer-inline')
-WritableSignal<T> signal<T>(T initialValue) {
-  return SignalNode(
-    flags: .mutable,
-    currentValue: initialValue,
-    pendingValue: initialValue,
-  );
-}
+WritableSignal<T> signal<T>(T initialValue) => createSignalNode(initialValue);
 
 /// Creates a cached value derived by [getter] from other signals.
 ///
@@ -137,12 +131,12 @@ Effect effect<T>(EffectCallback<T> fn) {
       ),
       prevSub = setActiveSub(e);
   if (prevSub != null) _own(e, prevSub);
+  final prevDepth = runDepth++;
   try {
-    ++runDepth;
     e.cleanup = e.runEffect();
     return e;
   } finally {
-    --runDepth;
+    runDepth = prevDepth;
     activeSub = prevSub;
     e.flags &= ~ReactiveFlags.recursedCheck;
   }
@@ -171,6 +165,6 @@ EffectScope effectScope(void Function() fn) {
 
 /// Makes [parent] dispose [child] when it reruns or stops.
 void _own(ReactiveNode child, ReactiveNode parent) {
-  link(child, parent, 0);
+  system.link(child, parent, 0);
   parent.flags |= hasChildEffect;
 }

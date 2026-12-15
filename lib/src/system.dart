@@ -90,27 +90,36 @@ final class Link({
   var Link? nextDep,
 });
 
-final class Stack({required var Link? value, var Stack? prev});
+final class Stack({required var Link? value, var Stack? prev}) {
+  Stack? next;
+}
 
-// Frames released by checkDirty, reused so deep checks do not allocate.
+// Reuse whole paths. A nested check takes a separate path while its caller
+// is still traversing one. Only idle roots use prev to link the free list.
 Stack? _spareFrames;
 
 @pragma('vm:prefer-inline')
 Stack _pushFrame(Link value, Stack? prev) {
+  if (prev != null) {
+    final frame = prev.next ??= Stack(value: null, prev: prev);
+    frame.value = value;
+    return frame;
+  }
   final frame = _spareFrames;
-  if (frame == null) return Stack(value: value, prev: prev);
+  if (frame == null) return Stack(value: value);
   _spareFrames = frame.prev;
   return frame
-    ..value = value
-    ..prev = prev;
+    ..prev = null
+    ..value = value;
 }
 
 @pragma('vm:prefer-inline')
 void _releaseFrame(Stack frame) {
-  frame
-    ..value = null
-    ..prev = _spareFrames;
-  _spareFrames = frame;
+  frame.value = null;
+  if (frame.prev == null) {
+    frame.prev = _spareFrames;
+    _spareFrames = frame;
+  }
 }
 
 /// A push-pull propagation engine over a graph of [ReactiveNode]s.
@@ -179,17 +188,34 @@ abstract class const ReactiveSystem() {
   /// The implementation maintains two doubly-linked lists:
   /// - deps/depsTail on the subscriber for its dependencies
   /// - subs/subsTail on the dependency for its subscribers
+  @pragma('vm:prefer-inline')
   void link(ReactiveNode dep, ReactiveNode sub, int version) {
     final prevDep = sub.depsTail;
-    if (prevDep != null && identical(prevDep.dep, dep)) {
-      return;
+    final Link? nextDep;
+    if (prevDep == null) {
+      nextDep = sub.deps;
+    } else {
+      if (identical(prevDep.dep, dep)) return;
+      nextDep = prevDep.nextDep;
     }
-    final nextDep = prevDep != null ? prevDep.nextDep : sub.deps;
     if (nextDep != null && identical(nextDep.dep, dep)) {
       nextDep.version = version;
       sub.depsTail = nextDep;
       return;
     }
+    _insertLink(dep, sub, version, prevDep, nextDep);
+  }
+
+  // Reads usually confirm an existing link. Keep allocation off that path.
+  @pragma('vm:never-inline')
+  @pragma('wasm:never-inline')
+  void _insertLink(
+    ReactiveNode dep,
+    ReactiveNode sub,
+    int version,
+    Link? prevDep,
+    Link? nextDep,
+  ) {
     final prevSub = dep.subsTail;
     if (prevSub != null &&
         prevSub.version == version &&
@@ -203,7 +229,6 @@ abstract class const ReactiveSystem() {
       prevDep: prevDep,
       nextDep: nextDep,
       prevSub: prevSub,
-      nextSub: null,
     );
     if (nextDep != null) {
       nextDep.prevDep = newLink;
@@ -230,6 +255,7 @@ abstract class const ReactiveSystem() {
   ///
   /// Returns the next link in the subscriber's dependency list, or `null`
   /// if this was the last dependency.
+  @pragma('vm:prefer-inline')
   Link? unlink(Link link, ReactiveNode sub) {
     final dep = link.dep,
         prevDep = link.prevDep,
@@ -273,8 +299,138 @@ abstract class const ReactiveSystem() {
   ///
   /// The propagation stops at non-mutable nodes (like effects) or when
   /// circular dependencies are detected.
-  @pragma('vm:align-loops')
+  @pragma('vm:prefer-inline')
   void propagate(Link link, [bool innerWrite = false]) {
+    final last = propagateDeferringLast(link, innerWrite);
+    if (last != null) notify(last);
+  }
+
+  /// Propagates changes to immediate subscribers only.
+  ///
+  /// Unlike [propagate], this method only marks direct subscribers as dirty
+  /// without recursive traversal. Used when a node's value has been confirmed
+  /// to change and all immediate dependents need notification.
+  ///
+  /// Typically called after successful updates to notify immediate subscribers
+  /// that their dependency has changed.
+  @pragma('vm:align-loops')
+  @pragma('vm:prefer-inline')
+  @pragma('dart2js:tryInline')
+  void shallowPropagate(Link link) {
+    Link? curr = link;
+    do {
+      final sub = curr!.sub, flags = sub.flags;
+      if ((flags & ReactiveFlags.pending) != .none &&
+          (flags & ReactiveFlags.dirty) == .none) {
+        sub.flags = flags | ReactiveFlags.dirty;
+        if ((flags & ReactiveFlags.watching) != .none &&
+            (flags & ReactiveFlags.recursedCheck) == .none) {
+          notify(sub);
+        }
+      }
+    } while ((curr = curr.nextSub) != null);
+  }
+
+  /// Checks if a node is dirty by examining its dependencies.
+  ///
+  /// Traverses [sub]'s dependencies starting from [link] to determine if
+  /// any have changed. If a dependency is dirty or pending, recursively
+  /// checks its dependencies.
+  ///
+  /// This pull-based checking ensures values are only recomputed when
+  /// actually needed, avoiding unnecessary calculations.
+  ///
+  /// Returns `true` if any dependency has changed, requiring [sub] to update,
+  /// or `false` if all dependencies are clean.
+  @pragma('vm:align-loops')
+  @pragma('vm:prefer-inline')
+  bool checkDirty(Link link, ReactiveNode sub) {
+    Stack? stack;
+    scan:
+    while (true) {
+      var dirty = false;
+      while (true) {
+        if ((sub.flags & ReactiveFlags.dirty) != .none) {
+          dirty = true;
+          break;
+        }
+        final dep = link.dep, flags = dep.flags;
+        if ((flags & ReactiveFlags.dirty) != .none &&
+            (flags & ReactiveFlags.mutable) != .none) {
+          dirty = _updateAndPropagate(dep);
+          if (dirty) break;
+        } else if ((flags & ReactiveFlags.pending) != .none &&
+            (flags & ReactiveFlags.mutable) != .none) {
+          stack = _pushFrame(link, stack);
+          link = dep.deps!;
+          sub = dep;
+          continue;
+        }
+        final next = link.nextDep;
+        if (next == null) break;
+        link = next;
+      }
+
+      // Updates may rewire the graph. Return along the original path.
+      while (stack != null) {
+        final frame = stack;
+        link = frame.value!;
+        stack = frame.prev;
+        _releaseFrame(frame);
+        final child = sub;
+        sub = link.sub;
+        if (dirty) {
+          dirty = _updateAndPropagate(child);
+          if (dirty) continue;
+        } else {
+          child.flags &= ~ReactiveFlags.pending;
+        }
+        final next = link.nextDep;
+        if (next != null) {
+          link = next;
+          continue scan;
+        }
+      }
+
+      return dirty && sub.flags != .none;
+    }
+  }
+
+  @pragma('vm:prefer-inline')
+  @pragma('dart2js:tryInline')
+  @pragma('wasm:prefer-inline')
+  bool _updateAndPropagate(ReactiveNode node) {
+    // User code can detach the current subscriber during update.
+    final subs = node.subs;
+    final changed = update(node);
+    if (changed && subs!.nextSub != null) shallowPropagate(subs);
+    return changed;
+  }
+
+  /// Validates that a link belongs to a node's dependency list.
+  ///
+  /// Checks if [checkLink] is present in [sub]'s dependency chain.
+  /// Used during propagation to ensure link integrity and detect
+  /// stale references.
+  ///
+  /// Returns `true` if the link is valid, `false` otherwise.
+  @pragma('vm:align-loops')
+  bool isValidLink(Link checkLink, ReactiveNode sub) {
+    Link? link = sub.depsTail;
+    while (link != null) {
+      if (identical(link, checkLink)) return true;
+      link = link.prevDep;
+    }
+    return false;
+  }
+}
+
+// Both callers use the same traversal. A terminal watcher can be handed
+// back after the graph is marked. The caller must deliver its notification.
+extension DeferredNotification on ReactiveSystem {
+  @pragma('vm:align-loops')
+  @pragma('vm:prefer-inline')
+  ReactiveNode? propagateDeferringLast(Link link, bool innerWrite) {
     Link? next = link.nextSub;
     Stack? stack;
     final mark = innerWrite
@@ -308,6 +464,12 @@ abstract class const ReactiveSystem() {
       }
 
       if ((flags & ReactiveFlags.watching) != .none) {
+        // Only hand a watcher to the caller after every branch is marked.
+        if (next == null &&
+            stack == null &&
+            (flags & ReactiveFlags.mutable) == .none) {
+          return sub;
+        }
         notify(sub);
       }
 
@@ -329,130 +491,10 @@ abstract class const ReactiveSystem() {
         continue;
       }
 
-      if (stack == null) return;
+      if (stack == null) return null;
       link = stack.value!;
       stack = stack.prev;
       next = link.nextSub;
     } while (true);
-  }
-
-  /// Propagates changes to immediate subscribers only.
-  ///
-  /// Unlike [propagate], this method only marks direct subscribers as dirty
-  /// without recursive traversal. Used when a node's value has been confirmed
-  /// to change and all immediate dependents need notification.
-  ///
-  /// Typically called after successful updates to notify immediate subscribers
-  /// that their dependency has changed.
-  @pragma('vm:align-loops')
-  void shallowPropagate(Link link) {
-    Link? curr = link;
-    do {
-      final sub = curr!.sub, flags = sub.flags;
-      if ((flags & (ReactiveFlags.dirty | ReactiveFlags.pending)) == .pending) {
-        sub.flags = flags | ReactiveFlags.dirty;
-        if ((flags & (ReactiveFlags.watching | ReactiveFlags.recursedCheck)) ==
-            .watching) {
-          notify(sub);
-        }
-      }
-    } while ((curr = curr.nextSub) != null);
-  }
-
-  /// Checks if a node is dirty by examining its dependencies.
-  ///
-  /// Traverses [sub]'s dependencies starting from [link] to determine if
-  /// any have changed. If a dependency is dirty or pending, recursively
-  /// checks its dependencies.
-  ///
-  /// This pull-based checking ensures values are only recomputed when
-  /// actually needed, avoiding unnecessary calculations.
-  ///
-  /// Returns `true` if any dependency has changed, requiring [sub] to update,
-  /// or `false` if all dependencies are clean.
-  @pragma('vm:align-loops')
-  bool checkDirty(Link link, ReactiveNode sub) {
-    Stack? stack;
-    int checkDepth = 0;
-    bool dirty = false;
-
-    top:
-    do {
-      final dep = link.dep, flags = dep.flags;
-
-      if ((sub.flags & ReactiveFlags.dirty) != .none) {
-        dirty = true;
-      } else if ((flags & (ReactiveFlags.mutable | ReactiveFlags.dirty)) ==
-          (ReactiveFlags.mutable | ReactiveFlags.dirty)) {
-        final subs = dep.subs;
-        if (update(dep)) {
-          if (subs!.nextSub != null) {
-            shallowPropagate(subs);
-          }
-          dirty = true;
-        }
-      } else if ((flags & (ReactiveFlags.mutable | ReactiveFlags.pending)) ==
-          (ReactiveFlags.mutable | ReactiveFlags.pending)) {
-        stack = _pushFrame(link, stack);
-        link = dep.deps!;
-        sub = dep;
-        ++checkDepth;
-        continue;
-      }
-
-      if (!dirty) {
-        final nextDep = link.nextDep;
-        if (nextDep != null) {
-          link = nextDep;
-          continue;
-        }
-      }
-
-      while ((checkDepth--) > 0) {
-        final frame = stack!;
-        link = frame.value!;
-        stack = frame.prev;
-        _releaseFrame(frame);
-        final parent = link.sub;
-        if (dirty) {
-          final subs = sub.subs;
-          if (update(sub)) {
-            if (subs!.nextSub != null) {
-              shallowPropagate(subs);
-            }
-            sub = parent;
-            continue;
-          }
-          dirty = false;
-        } else {
-          sub.flags &= ~ReactiveFlags.pending;
-        }
-        sub = parent;
-        final nextDep = link.nextDep;
-        if (nextDep != null) {
-          link = nextDep;
-          continue top;
-        }
-      }
-
-      return dirty && sub.flags != .none;
-    } while (true);
-  }
-
-  /// Validates that a link belongs to a node's dependency list.
-  ///
-  /// Checks if [checkLink] is present in [sub]'s dependency chain.
-  /// Used during propagation to ensure link integrity and detect
-  /// stale references.
-  ///
-  /// Returns `true` if the link is valid, `false` otherwise.
-  @pragma('vm:align-loops')
-  bool isValidLink(Link checkLink, ReactiveNode sub) {
-    Link? link = sub.depsTail;
-    while (link != null) {
-      if (identical(link, checkLink)) return true;
-      link = link.prevDep;
-    }
-    return false;
   }
 }

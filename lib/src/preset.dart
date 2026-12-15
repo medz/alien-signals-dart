@@ -659,19 +659,25 @@ void disposeAllDepsInReverse(ReactiveNode sub) {
 @pragma('dart2js:tryInline')
 @pragma('wasm:prefer-inline')
 void purgeDeps(ReactiveNode sub) {
-  final depsTail = sub.depsTail;
-  final dep = depsTail != null ? depsTail.nextDep : sub.deps;
+  final dep = _firstStale(sub);
   if (dep != null) _purgeFrom(sub, dep);
+}
+
+@pragma('vm:prefer-inline')
+Link? _firstStale(ReactiveNode sub) {
+  final tail = sub.depsTail;
+  return tail == null ? sub.deps : tail.nextDep;
 }
 
 @pragma('vm:align-loops')
 @pragma('vm:never-inline')
 void _purgeFrom(ReactiveNode sub, Link? dep) {
   while (dep != null) {
-    final stale = dep;
-    dep = system.unlink(stale, sub);
+    system.unlink(dep, sub);
     // New links are inserted before stale ones. A retired link must not
     // retain every future replacement through a chain of predecessors.
-    stale.prevDep = null;
+    dep.prevDep = null;
+    // Unwatching a dependency can run a cleanup that purges the rest.
+    dep = _firstStale(sub);
   }
 }

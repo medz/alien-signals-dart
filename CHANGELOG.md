@@ -10,8 +10,8 @@
 
 ### Fixes
 
-- Detach purged dependency links from their replacements when a computed
-  value switches branches.
+- Detach retired links when a computed value switches branches and keep live
+  dependencies intact if a cleanup purges the remaining links.
 
 ## 2.5.1
 

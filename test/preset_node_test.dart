@@ -89,6 +89,23 @@ void main() {
     expect(retired.prevDep, isNull);
   });
 
+  test('a nested purge during cleanup keeps the live dependency', () {
+    final enabled = signal(true), extra = signal(2);
+    late final Computed<int> selected;
+    void cleanup() => purgeDeps(selected as ReactiveNode);
+    final child = computed((_) {
+      effect(() => cleanup);
+      return 1;
+    });
+    selected = computed((_) => enabled() ? child() + extra() : 0);
+
+    expect(selected(), 3);
+    enabled.set(false);
+    expect(selected(), 0);
+    enabled.set(true);
+    expect(selected(), 3);
+  });
+
   test('stopping a computed disposes child effects in reverse order', () {
     final disposed = <String>[];
     final value = computed((_) {

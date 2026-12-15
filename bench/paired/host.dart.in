@@ -1,0 +1,37 @@
+// Run by dn test. Both libraries are loaded in one isolate.
+import 'dart:convert';
+import 'dart:io';
+import 'package:test/test.dart';
+
+import 'a.dart' as a;
+import 'b.dart' as b;
+import 'work.dart';
+
+void main() {
+  test('paired signals', () {
+    final modules = [a.cases, b.cases];
+    final result = <Object>[Platform.version];
+    if (audit) {
+      for (final module in modules) {
+        result.add({
+          for (final e in module.entries) e.key: Trial(e.key, e.value).trace(),
+        });
+      }
+    } else {
+      final plan = jsonDecode(File('plan.json').readAsStringSync()) as List;
+      for (final [String name, int n, List setup, List slots] in plan) {
+        final graphs = <int, Trial>{
+          for (final slot in setup)
+            slot: Trial(name, modules[slot ~/ 2][name]!),
+        };
+        for (final slot in slots) {
+          result.add(graphs[slot]!.sample(n));
+        }
+        for (final trial in graphs.values) {
+          trial.graph.stop();
+        }
+      }
+    }
+    File('samples.json').writeAsStringSync(jsonEncode(result));
+  }, timeout: const Timeout(Duration(minutes: 10)));
+}
